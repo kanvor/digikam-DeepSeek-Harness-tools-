@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "digiKam tools",
-    "description": "Read and repair the local digiKam library in MariaDB: search photos and videos by filename, album, tag, rating or date, inspect one item, list tags and albums, run integrity checks, and apply guarded repairs with a backup. Read-only unless you confirm a change."
+    "description": "Read and repair the local digiKam library in MariaDB: search by filename, album, tag, rating, date, camera, lens, ISO, aperture or GPS; inspect items; edit the tag tree; list people, albums, duplicates and statistics; manage geotags, disk files, exports, thumbnails and backups; run integrity checks and guarded repairs. Read-only unless you confirm a change."
   }
 }

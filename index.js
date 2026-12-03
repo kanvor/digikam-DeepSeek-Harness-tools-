@@ -7,8 +7,8 @@
  * digiKam's own database client.
  */
 import { spawn } from 'node:child_process'
-import { createWriteStream, existsSync, readFileSync } from 'node:fs'
-import { mkdir, stat } from 'node:fs/promises'
+import { createReadStream, createWriteStream, existsSync, readFileSync } from 'node:fs'
+import { copyFile, mkdir, readdir, stat, unlink } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -304,6 +304,8 @@ export function apply(ctx, rawConfig) {
   async function buildFilter(filter = {}) {
     const collections = await loadCollections()
     const clauses = []
+    const metadata = (condition) => `EXISTS (SELECT 1 FROM ImageMetadata m WHERE m.imageid = i.id AND ${condition})`
+    const positions = (condition) => `EXISTS (SELECT 1 FROM ImagePositions p WHERE p.imageid = i.id AND ${condition})`
     if (filter.includeHidden !== true) clauses.push('i.status = 1')
     if (filter.media === 'image') clauses.push('i.category = 1')
     if (filter.media === 'video') clauses.push('i.category = 2')
@@ -323,23 +325,67 @@ export function apply(ctx, rawConfig) {
       const to = dateOf(filter.to)
       clauses.push(to.length === 10 ? `ii.creationDate < ${lit(dayAfter(to))}` : `ii.creationDate <= ${lit(to)}`)
     }
+    if (filter.year != null) clauses.push(`YEAR(ii.creationDate) = ${intOf(filter.year, 'year')}`)
     if (filter.tag) {
       const ids = await resolveTagIds(filter.tag)
       clauses.push(ids.length ? `i.id IN (SELECT imageid FROM ImageTags WHERE tagid IN (${ids.join(',')}))` : '1 = 0')
     }
     if (filter.untagged === true) clauses.push('NOT EXISTS (SELECT 1 FROM ImageTags it WHERE it.imageid = i.id)')
+    if (filter.cameraMake) clauses.push(metadata(`m.make LIKE ${lit(`%${likeTerm(filter.cameraMake)}%`)}`))
+    if (filter.cameraModel) clauses.push(metadata(`m.model LIKE ${lit(`%${likeTerm(filter.cameraModel)}%`)}`))
+    if (filter.lens) clauses.push(metadata(`m.lens LIKE ${lit(`%${likeTerm(filter.lens)}%`)}`))
+    if (filter.isoMin != null) clauses.push(metadata(`m.sensitivity >= ${intOf(filter.isoMin, 'isoMin')}`))
+    if (filter.isoMax != null) clauses.push(metadata(`m.sensitivity <= ${intOf(filter.isoMax, 'isoMax')}`))
+    if (filter.apertureMin != null) clauses.push(metadata(`m.aperture >= ${Number(filter.apertureMin)}`))
+    if (filter.apertureMax != null) clauses.push(metadata(`m.aperture <= ${Number(filter.apertureMax)}`))
+    if (filter.focalMin != null) clauses.push(metadata(`m.focalLength >= ${Number(filter.focalMin)}`))
+    if (filter.focalMax != null) clauses.push(metadata(`m.focalLength <= ${Number(filter.focalMax)}`))
+    if (filter.hasGps === true) clauses.push(positions('p.latitudeNumber IS NOT NULL AND p.longitudeNumber IS NOT NULL'))
+    if (filter.hasGps === false) clauses.push(`NOT ${positions('p.latitudeNumber IS NOT NULL AND p.longitudeNumber IS NOT NULL')}`)
+    if (filter.latMin != null) clauses.push(positions(`p.latitudeNumber >= ${Number(filter.latMin)}`))
+    if (filter.latMax != null) clauses.push(positions(`p.latitudeNumber <= ${Number(filter.latMax)}`))
+    if (filter.lonMin != null) clauses.push(positions(`p.longitudeNumber >= ${Number(filter.lonMin)}`))
+    if (filter.lonMax != null) clauses.push(positions(`p.longitudeNumber <= ${Number(filter.lonMax)}`))
+    if (filter.colorLabel) {
+      const name = COLOR_LABELS[String(filter.colorLabel)]
+      if (!name) throw new Error(`unknown colorLabel; use one of: ${Object.keys(COLOR_LABELS).join(', ')}`)
+      const id = await internalTagId(name)
+      clauses.push(id == null ? '1 = 0' : `i.id IN (SELECT imageid FROM ImageTags WHERE tagid = ${id})`)
+    }
+    if (filter.pickLabel) {
+      const name = PICK_LABELS[String(filter.pickLabel)]
+      if (!name) throw new Error(`unknown pickLabel; use one of: ${Object.keys(PICK_LABELS).join(', ')}`)
+      const id = await internalTagId(name)
+      clauses.push(id == null ? '1 = 0' : `i.id IN (SELECT imageid FROM ImageTags WHERE tagid = ${id})`)
+    }
     return { where: clauses.length ? clauses.join(' AND ') : '1 = 1', collections }
+  }
+
+  async function internalTagId(name) {
+    const { tags } = await loadTags()
+    return tags.find((tag) => tag.name === name)?.id ?? null
+  }
+
+  const SORTS = {
+    date_desc: 'ii.creationDate DESC, i.id DESC',
+    date_asc: 'ii.creationDate ASC, i.id ASC',
+    rating_desc: 'COALESCE(ii.rating, 0) DESC, ii.creationDate DESC',
+    name: 'i.name ASC, i.id ASC',
+    modified_desc: 'i.modificationDate DESC, i.id DESC',
+    random: 'RAND()',
   }
 
   async function selectImages(filter, limit, offset = 0) {
     const { where, collections } = await buildFilter(filter)
+    const order = SORTS[String(filter.sort ?? 'date_desc')]
+    if (!order) throw new Error(`unknown sort; use one of: ${Object.keys(SORTS).join(', ')}`)
     const rows = await query(`
       SELECT i.id, i.name, i.album, i.status, i.category, i.fileSize,
              ii.rating, ii.creationDate, ii.format, ii.width, ii.height
       FROM Images i
       LEFT JOIN ImageInformation ii ON ii.imageid = i.id
       WHERE ${where}
-      ORDER BY ii.creationDate DESC, i.id DESC
+      ORDER BY ${order}
       LIMIT ${intOf(limit, 'limit')} OFFSET ${intOf(offset, 'offset')}
     `)
     const tagsByImage = await loadImageTags(rows.map((row) => Number(row.id)))
@@ -493,6 +539,37 @@ export function apply(ctx, rawConfig) {
 
   // -------------------------------------------------------------------- tools
 
+  const selectionParameters = {
+    query: { type: 'string', description: 'Case-insensitive substring of the file name.' },
+    album: { type: 'string', description: 'Case-insensitive substring of the album folder path.' },
+    tag: { type: 'string', description: 'Tag id, exact tag name, or tag path substring. Matching tags include their sub-tags.' },
+    ratingMin: { type: 'integer', description: 'Minimum star rating, 0-5.' },
+    ratingMax: { type: 'integer', description: 'Maximum star rating, 0-5.' },
+    from: { type: 'string', description: 'Earliest capture date, YYYY-MM-DD.' },
+    to: { type: 'string', description: 'Latest capture date, YYYY-MM-DD (inclusive).' },
+    year: { type: 'integer', description: 'Exact capture year.' },
+    media: { type: 'string', enum: ['all', 'image', 'video'], description: 'Media type filter; defaults to all.' },
+    untagged: { type: 'boolean', description: 'Only items without any tag.' },
+    includeHidden: { type: 'boolean', description: 'Include items hidden in digiKam; default false.' },
+    cameraMake: { type: 'string', description: 'Camera make substring, e.g. Apple or Canon.' },
+    cameraModel: { type: 'string', description: 'Camera model substring.' },
+    lens: { type: 'string', description: 'Lens name substring.' },
+    isoMin: { type: 'integer', description: 'Minimum ISO sensitivity.' },
+    isoMax: { type: 'integer', description: 'Maximum ISO sensitivity.' },
+    apertureMin: { type: 'number', description: 'Minimum f-number (wider aperture).' },
+    apertureMax: { type: 'number', description: 'Maximum f-number.' },
+    focalMin: { type: 'number', description: 'Minimum focal length in mm.' },
+    focalMax: { type: 'number', description: 'Maximum focal length in mm.' },
+    hasGps: { type: 'boolean', description: 'true for items with GPS coordinates, false for items without.' },
+    latMin: { type: 'number', description: 'South bound of a GPS box.' },
+    latMax: { type: 'number', description: 'North bound of a GPS box.' },
+    lonMin: { type: 'number', description: 'West bound of a GPS box.' },
+    lonMax: { type: 'number', description: 'East bound of a GPS box.' },
+    colorLabel: { type: 'string', enum: Object.keys(COLOR_LABELS), description: 'digiKam color label.' },
+    pickLabel: { type: 'string', enum: Object.keys(PICK_LABELS), description: 'digiKam pick label.' },
+    sort: { type: 'string', enum: ['date_desc', 'date_asc', 'rating_desc', 'name', 'modified_desc', 'random'], description: 'Result order; defaults to date_desc.' },
+  }
+
   ctx.tools.register({
     name: 'digikam_status',
     description: 'Show the state of the local digiKam collection: MariaDB connection, photo/video/album/tag counts, collection roots and whether their disks are mounted, and whether digiKam is running. Use it first when a digiKam question needs orientation.',
@@ -566,28 +643,10 @@ export function apply(ctx, rawConfig) {
       type: 'object',
       additionalProperties: false,
       properties: {
-        query: { type: 'string', description: 'Case-insensitive substring of the file name.' },
-        album: { type: 'string', description: 'Case-insensitive substring of the album folder path.' },
-        tag: { type: 'string', description: 'Tag id, exact tag name, or tag path substring. Matching tags include their sub-tags.' },
-        ratingMin: { type: 'integer', description: 'Minimum star rating, 0-5.' },
-        ratingMax: { type: 'integer', description: 'Maximum star rating, 0-5.' },
-        from: { type: 'string', description: 'Earliest capture date, YYYY-MM-DD.' },
-        to: { type: 'string', description: 'Latest capture date, YYYY-MM-DD (inclusive).' },
-        media: { type: 'string', enum: ['all', 'image', 'video'], description: 'Media type filter; defaults to all.' },
-        untagged: { type: 'boolean', description: 'Only items without any tag.' },
-        includeHidden: { type: 'boolean', description: 'Include items hidden in digiKam; default false.' },
+        ...selectionParameters,
         limit: { type: 'integer', description: 'Maximum rows, 1-500. Defaults to 50.' },
         offset: { type: 'integer', description: 'Rows to skip for paging.' },
       },
-    },
-    output: {
-      schema: {
-        type: 'object',
-        additionalProperties: false,
-        properties: { text: { type: 'string' } },
-        required: ['text'],
-      },
-      render: (_args, value) => [{ type: 'text', text: value.text }],
     },
     async execute(args = {}) {
       const limit = Math.min(Math.max(Number(args.limit ?? 50), 1), 500)
@@ -717,6 +776,1072 @@ export function apply(ctx, rawConfig) {
         .slice(0, limit)
       if (items.length === 0) return { text: 'No matching tags.' }
       return { text: items.map((item) => `#${item.id}  ${item.count} photo(s)  ${item.path}`).join('\n') }
+    },
+  })
+
+  let tagIndexCache = null
+  let tagPathCache = null
+
+  async function tagIndex() {
+    if (!tagIndexCache) {
+      const { tags, byId, pathOf } = await loadTags()
+      tagIndexCache = byId
+      tagPathCache = pathOf
+    }
+    return tagIndexCache
+  }
+
+  function resetTagCache() {
+    tagIndexCache = null
+    tagPathCache = null
+  }
+
+  async function subtreeIds(rootId) {
+    const rows = await query(`SELECT id FROM TagsTree WHERE pid = ${rootId}`)
+    return [rootId, ...rows.map((row) => Number(row.id))]
+  }
+
+  async function ancestorsOf(tag) {
+    const index = await tagIndex()
+    const list = []
+    let current = tag
+    const seen = new Set([tag.id])
+    while (current && current.pid >= 0) {
+      const parent = index.get(current.pid)
+      if (!parent || seen.has(parent.id)) break
+      seen.add(parent.id)
+      list.push(parent)
+      current = parent
+    }
+    return list
+  }
+
+  async function resolveTagExact(ref) {
+    const text = String(ref ?? '').trim()
+    if (!text) throw new Error('tag reference is empty')
+    const { tags, pathOf, byId } = await loadTags()
+    if (/^\d+$/.test(text) && byId.has(Number(text))) return byId.get(Number(text))
+    const matches = tags.filter((tag) => tag.name.toLowerCase() === text.toLowerCase() || pathOf(tag).toLowerCase() === text.toLowerCase())
+    if (matches.length === 1) return matches[0]
+    if (matches.length > 1) throw new Error(`tag ${JSON.stringify(ref)} is ambiguous: ${matches.map((tag) => `${pathOf(tag)} (#${tag.id})`).join(', ')}`)
+    throw new Error(`tag ${JSON.stringify(ref)} not found`)
+  }
+
+  async function rebuildSubtreeStatements(rootId, overrides = new Map()) {
+    const index = await tagIndex()
+    const ids = await subtreeIds(rootId)
+    const statements = [`DELETE FROM TagsTree WHERE id IN (${ids.join(',')});`]
+    for (const id of ids) {
+      const tag = index.get(id)
+      if (!tag) continue
+      let parentId = overrides.has(id) ? overrides.get(id) : tag.pid
+      const seen = new Set([id])
+      while (parentId >= 0) {
+        const parent = index.get(parentId)
+        if (!parent || seen.has(parent.id)) break
+        seen.add(parent.id)
+        statements.push(`INSERT INTO TagsTree (id, pid) VALUES (${id}, ${parent.id});`)
+        parentId = parent.pid
+      }
+    }
+    return statements
+  }
+
+  ctx.tools.register({
+    name: 'digikam_tag_admin',
+    description: 'Inspect and change the digiKam tag hierarchy: show the tree, create, rename, move, merge or delete tags. Dry-run by default; a real change needs confirm: true, a backup, and a quit digiKam (or allowWhileRunning: true).',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['tree', 'create', 'rename', 'move', 'merge', 'delete'], description: 'Operation.' },
+        tag: { type: 'string', description: 'Source tag: id, exact name or full path.' },
+        name: { type: 'string', description: 'New name for rename, or name for create.' },
+        parent: { type: 'string', description: 'Parent tag for create/move; omit for a root tag.' },
+        target: { type: 'string', description: 'Merge destination tag.' },
+        recursive: { type: 'boolean', description: 'For delete: remove the tag and its whole subtree.' },
+        reparentTo: { type: 'string', description: 'For delete: move child tags there instead of deleting them.' },
+        includeInternal: { type: 'boolean', description: 'For tree: include internal tags such as color labels.' },
+        limit: { type: 'integer', description: 'For tree: maximum lines, defaults to 200.' },
+        dryRun: { type: 'boolean', description: 'Preview only; defaults to true.' },
+        confirm: { type: 'boolean', description: 'Must be true for a real change.' },
+        allowWhileRunning: { type: 'boolean', description: 'Write even though digiKam is running.' },
+        backup: { type: 'boolean', description: 'Back up the core schema first; defaults to true.' },
+      },
+      required: ['action'],
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { text: { type: 'string' } },
+        required: ['text'],
+      },
+      render: (_args, value) => [{ type: 'text', text: value.text }],
+    },
+    async execute(args = {}) {
+      const action = String(args.action ?? '')
+      if (!['tree', 'create', 'rename', 'move', 'merge', 'delete'].includes(action)) throw new Error('unknown action')
+      if (action === 'tree') return tagTree(args)
+      const dryRun = args.dryRun !== false
+      if (!dryRun && (await digikamRunning()) && args.allowWhileRunning !== true) {
+        throw new Error('digiKam is running. Quit it (digiKam → Quit) or pass allowWhileRunning: true.')
+      }
+      if (!dryRun && args.confirm !== true) throw new Error('a real change needs confirm: true')
+
+      const tag = args.tag ? await resolveTagExact(args.tag) : null
+      const statements = []
+      let summary = ''
+
+      if (action === 'create') {
+        const name = String(args.name ?? '').trim()
+        if (!name) throw new Error('create needs a name')
+        if (name.includes('/')) throw new Error('the name must not contain "/"')
+        const parent = args.parent ? await resolveTagExact(args.parent) : null
+        const parentId = parent ? parent.id : 0
+        const siblings = await query(`SELECT id, name FROM Tags WHERE pid = ${parentId}`)
+        if (siblings.some((row) => String(row.name).toLowerCase() === name.toLowerCase())) {
+          throw new Error(`tag ${JSON.stringify(name)} already exists under that parent`)
+        }
+        const nextId = Number((await query('SELECT COALESCE(MAX(id), 0) + 1 AS id FROM Tags'))[0].id)
+        statements.push(`INSERT INTO Tags (id, pid, name, icon, iconkde) VALUES (${nextId}, ${parentId}, ${lit(name)}, NULL, NULL);`)
+        const rootTag = (await tagIndex()).get(0)
+        const ancestors = parent ? [parent, ...await ancestorsOf(parent)] : (rootTag ? [rootTag] : [])
+        for (const ancestor of ancestors) {
+          statements.push(`INSERT INTO TagsTree (id, pid) VALUES (${nextId}, ${ancestor.id});`)
+        }
+        summary = `create tag ${JSON.stringify(name)} (#${nextId}) under ${parent ? parent.name : 'root'}`
+      }
+
+      if (action === 'rename') {
+        if (!tag) throw new Error('rename needs a tag')
+        const name = String(args.name ?? '').trim()
+        if (!name || name.includes('/')) throw new Error('rename needs a plain name without "/"')
+        statements.push(`UPDATE Tags SET name = ${lit(name)} WHERE id = ${tag.id};`)
+        summary = `rename #${tag.id} ${tag.name} → ${name}`
+      }
+
+      if (action === 'move') {
+        if (!tag) throw new Error('move needs a tag')
+        const parent = args.parent ? await resolveTagExact(args.parent) : null
+        const parentId = parent ? parent.id : 0
+        if (parent && (await subtreeIds(tag.id)).includes(parent.id)) throw new Error('cannot move a tag into its own subtree')
+        if (parentId === tag.pid) throw new Error('tag is already there')
+        statements.push(`UPDATE Tags SET pid = ${parentId} WHERE id = ${tag.id};`)
+        statements.push(...await rebuildSubtreeStatements(tag.id, new Map([[tag.id, parentId]])))
+        summary = `move #${tag.id} ${tag.name} → ${parent ? parent.name : 'root'}`
+      }
+
+      if (action === 'merge') {
+        if (!tag) throw new Error('merge needs a tag')
+        const target = await resolveTagExact(args.target ?? '')
+        if (target.id === tag.id) throw new Error('source and target are the same tag')
+        if ((await subtreeIds(tag.id)).includes(target.id)) throw new Error('cannot merge a tag into its own subtree')
+        statements.push(`INSERT IGNORE INTO ImageTags (imageid, tagid) SELECT imageid, ${target.id} FROM ImageTags WHERE tagid = ${tag.id};`)
+        statements.push(`UPDATE ImageTagProperties SET tagid = ${target.id} WHERE tagid = ${tag.id};`)
+        const children = await query(`SELECT id FROM Tags WHERE pid = ${tag.id}`)
+        for (const child of children) {
+          const childId = Number(child.id)
+          statements.push(`UPDATE Tags SET pid = ${target.id} WHERE id = ${childId};`)
+          statements.push(...await rebuildSubtreeStatements(childId, new Map([[childId, target.id]])))
+        }
+        statements.push(`DELETE FROM ImageTags WHERE tagid = ${tag.id};`)
+        statements.push(`DELETE FROM ImageTagProperties WHERE tagid = ${tag.id};`)
+        statements.push(`DELETE FROM TagsTree WHERE id = ${tag.id} OR pid = ${tag.id};`)
+        statements.push(`DELETE FROM Tags WHERE id = ${tag.id};`)
+        summary = `merge ${tag.name} (#${tag.id}) into ${target.name} (#${target.id})`
+      }
+
+      if (action === 'delete') {
+        if (!tag) throw new Error('delete needs a tag')
+        if (tag.id === 0) throw new Error('cannot delete the internal root tag')
+        const children = await query(`SELECT id, name FROM Tags WHERE pid = ${tag.id}`)
+        if (children.length > 0 && args.recursive !== true && !args.reparentTo) {
+          throw new Error(`tag #${tag.id} has ${children.length} child tag(s); pass recursive: true or reparentTo`)
+        }
+        const ids = args.recursive === true ? await subtreeIds(tag.id) : [tag.id]
+        const reparent = args.reparentTo ? await resolveTagExact(args.reparentTo) : null
+        if (reparent && ids.includes(reparent.id)) throw new Error('cannot reparent into a tag being deleted')
+        for (const child of children) {
+          const childId = Number(child.id)
+          if (ids.includes(childId)) continue
+          const parentId = reparent ? reparent.id : 0
+          statements.push(`UPDATE Tags SET pid = ${parentId} WHERE id = ${childId};`)
+          statements.push(...await rebuildSubtreeStatements(childId, new Map([[childId, parentId]])))
+        }
+        statements.push(`DELETE FROM ImageTags WHERE tagid IN (${ids.join(',')});`)
+        statements.push(`DELETE FROM ImageTagProperties WHERE tagid IN (${ids.join(',')});`)
+        statements.push(`DELETE FROM TagsTree WHERE id IN (${ids.join(',')}) OR pid IN (${ids.join(',')});`)
+        statements.push(`DELETE FROM Tags WHERE id IN (${ids.join(',')});`)
+        summary = `delete ${tag.name} (#${tag.id})${args.recursive === true ? ` and ${ids.length - 1} descendant(s)` : ''}`
+      }
+
+      if (dryRun) return { text: `DRY RUN — would ${summary}. Re-run with confirm: true to apply.` }
+      const backup = args.backup === false ? null : await backupDatabase(settings.database)
+      await exec(`START TRANSACTION;\n${statements.join('\n')}\nCOMMIT;`)
+      resetTagCache()
+      return { text: [`Done: ${summary}.`, backup ? `Backup: ${backup.file}` : 'Backup skipped.'].join('\n') }
+    },
+  })
+
+  async function tagTree(args = {}) {
+    const { tags, pathOf } = await loadTags()
+    const counts = new Map()
+    for (const row of await query('SELECT tagid, COUNT(*) AS c FROM ImageTags GROUP BY tagid')) counts.set(Number(row.tagid), Number(row.c))
+    const children = new Map()
+    for (const tag of tags) {
+      if (!children.has(tag.pid)) children.set(tag.pid, [])
+      children.get(tag.pid).push(tag)
+    }
+    const limit = Math.min(Math.max(Number(args.limit ?? 200), 1), 2000)
+    const includeInternal = args.includeInternal === true
+    const lines = []
+    const walk = (parentId, depth) => {
+      for (const tag of (children.get(parentId) ?? []).sort((a, b) => (counts.get(b.id) ?? 0) - (counts.get(a.id) ?? 0))) {
+        if (lines.length >= limit) return
+        if (tag.name === '_Digikam_root_tag_') { walk(tag.id, depth); continue }
+        if (tag.name === '_Digikam_Internal_Tags_') {
+          if (includeInternal) walk(tag.id, depth)
+          continue
+        }
+        const path = pathOf(tag)
+        lines.push(`${'  '.repeat(depth)}#${tag.id} ${tag.name} (${counts.get(tag.id) ?? 0})${path !== tag.name ? `  ${path}` : ''}`)
+        walk(tag.id, depth + 1)
+      }
+    }
+    walk(0, 0)
+    if (lines.length === 0) return { text: 'No tags yet.' }
+    return { text: lines.join('\n') + (lines.length >= limit ? `\n… limit ${limit} reached (${tags.length} tags total)` : '') }
+  }
+
+  async function findPeopleRoot(explicit) {
+    const { tags, pathOf } = await loadTags()
+    if (explicit) return resolveTagExact(explicit)
+    const match = tags.find((tag) => tag.pid === 0 && /^(ľudia|people|osoby|lidé|lide|personen|família|familia)$/i.test(tag.name))
+    if (match) return match
+    throw new Error(`no people root tag found; pass root with one of: ${tags.filter((tag) => tag.pid === 0 && !tag.name.startsWith('_')).slice(0, 8).map((tag) => tag.name).join(', ')}`)
+  }
+
+  ctx.tools.register({
+    name: 'digikam_people',
+    description: 'Work with people in digiKam: list people with photo counts, show photos of one person, or list photos that were face-scanned but have no person tag. People are the leaf tags under the Ľudia/People root tag.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        person: { type: 'string', description: 'Person tag: id, name or full path. Omit to list people.' },
+        unassigned: { type: 'boolean', description: 'List photos with the face-scan tag that have no person tag.' },
+        root: { type: 'string', description: 'Override the people root tag.' },
+        limit: { type: 'integer', description: 'Maximum results, 1-500. Defaults to 50.' },
+        offset: { type: 'integer', description: 'Rows to skip for paging.' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { text: { type: 'string' } },
+        required: ['text'],
+      },
+      render: (_args, value) => [{ type: 'text', text: value.text }],
+    },
+    async execute(args = {}) {
+      const limit = Math.min(Math.max(Number(args.limit ?? 50), 1), 500)
+      const offset = Math.max(Number(args.offset ?? 0), 0)
+      const root = await findPeopleRoot(args.root)
+      const peopleIds = await subtreeIds(root.id)
+
+      if (args.person) {
+        const person = await resolveTagExact(args.person)
+        if (!peopleIds.includes(person.id)) throw new Error(`#${person.id} ${person.name} is not under the people root ${root.name}`)
+        const { rows, collections, tagsByImage } = await selectImages({ tag: String(person.id), sort: 'date_desc' }, limit, offset)
+        if (rows.length === 0) return { text: `No photos tagged ${person.name}.` }
+        return {
+          text: [`${person.name}: ${rows.length} photo(s)${rows.length === limit ? `, page ${Math.floor(offset / limit) + 1}` : ''}`]
+            .concat(rows.map((row) => describeRow(row, collections, tagsByImage))).join('\n'),
+        }
+      }
+
+      if (args.unassigned === true) {
+        const scanTags = await resolveTagIds('Scanned for Faces')
+        if (scanTags.length === 0) return { text: 'No "Scanned for Faces" tag; digiKam has not scanned faces in this collection.' }
+        const where = [
+          'i.status = 1',
+          `i.id IN (SELECT imageid FROM ImageTags WHERE tagid IN (${scanTags.join(',')}))`,
+          `i.id NOT IN (SELECT imageid FROM ImageTags WHERE tagid IN (${peopleIds.join(',')}))`,
+        ].join(' AND ')
+        const rows = await query(`
+          SELECT i.id, i.name, i.album, i.status, i.category, i.fileSize,
+                 ii.rating, ii.creationDate, ii.format, ii.width, ii.height
+          FROM Images i LEFT JOIN ImageInformation ii ON ii.imageid = i.id
+          WHERE ${where}
+          ORDER BY ii.creationDate DESC, i.id DESC
+          LIMIT ${limit} OFFSET ${offset}
+        `)
+        if (rows.length === 0) return { text: 'Every face-scanned photo already has a person tag.' }
+        const collections = await loadCollections()
+        const tagsByImage = await loadImageTags(rows.map((row) => Number(row.id)))
+        return {
+          text: [`${rows.length} face-scanned photo(s) without a person tag:`]
+            .concat(rows.map((row) => describeRow(row, collections, tagsByImage))).join('\n'),
+        }
+      }
+
+      const countRows = await query(`SELECT tagid, COUNT(*) AS c FROM ImageTags WHERE tagid IN (${peopleIds.join(',')}) GROUP BY tagid`)
+      const counts = new Map(countRows.map((row) => [Number(row.tagid), Number(row.c)]))
+      const { tags, byId, pathOf } = await loadTags()
+      const hasChildren = new Set(tags.filter((tag) => peopleIds.includes(tag.pid)).map((tag) => tag.pid))
+      const people = peopleIds
+        .map((id) => byId.get(id))
+        .filter((tag) => tag && tag.id !== root.id && !hasChildren.has(tag.id))
+        .map((tag) => ({ tag, count: counts.get(tag.id) ?? 0 }))
+        .sort((left, right) => right.count - left.count)
+        .slice(offset, offset + limit)
+      if (people.length === 0) return { text: `No people under ${pathOf(root)}.` }
+      const lines = people.map(({ tag, count }) => `#${tag.id}  ${count} photo(s)  ${pathOf(tag)}`)
+      return { text: [`People under ${pathOf(root)} (${people.length}):`].concat(lines).join('\n') }
+    },
+  })
+
+  function humanBytes(bytes) {
+    const value = Number(bytes ?? 0)
+    if (value >= 1024 ** 4) return `${(value / 1024 ** 4).toFixed(1)} TB`
+    if (value >= 1024 ** 3) return `${(value / 1024 ** 3).toFixed(1)} GB`
+    if (value >= 1024 ** 2) return `${(value / 1024 ** 2).toFixed(1)} MB`
+    return `${Math.round(value / 1024)} KB`
+  }
+
+  ctx.tools.register({
+    name: 'digikam_stats',
+    description: 'Summarize the digiKam library: totals and storage by year, months of one year, camera/lens usage, ISO and aperture distribution, ratings and labels, top tags and biggest albums, GPS coverage.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        year: { type: 'integer', description: 'Show the month breakdown for this capture year.' },
+        top: { type: 'integer', description: 'How many entries per ranking, 3-50. Defaults to 10.' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { text: { type: 'string' } },
+        required: ['text'],
+      },
+      render: (_args, value) => [{ type: 'text', text: value.text }],
+    },
+    async execute(args = {}) {
+      const top = Math.min(Math.max(Number(args.top ?? 10), 3), 50)
+      const lines = []
+      const totals = await query(`
+        SELECT i.category, COUNT(*) AS c, COALESCE(SUM(i.fileSize), 0) AS bytes
+        FROM Images i WHERE i.status = 1 GROUP BY i.category
+      `)
+      const images = totals.find((row) => Number(row.category) === 1) ?? { c: 0, bytes: 0 }
+      const videos = totals.find((row) => Number(row.category) === 2) ?? { c: 0, bytes: 0 }
+      lines.push(`Library: ${images.c} images (${humanBytes(images.bytes)}), ${videos.c} videos (${humanBytes(videos.bytes)})`)
+
+      const years = await query(`
+        SELECT YEAR(ii.creationDate) AS y, COUNT(*) AS c
+        FROM Images i JOIN ImageInformation ii ON ii.imageid = i.id
+        WHERE i.status = 1 AND ii.creationDate IS NOT NULL
+        GROUP BY y ORDER BY y DESC LIMIT 60
+      `)
+      if (years.length) {
+        const recent = years.slice(0, 12).reverse()
+        lines.push(`By year (newest first): ${years.map((row) => `${row.y}:${row.c}`).join('  ')}`)
+        lines.push(`Last 12 years: ${recent.map((row) => `${row.y} ${row.c}`).join(' · ')}`)
+      }
+
+      if (args.year != null) {
+        const months = await query(`
+          SELECT MONTH(ii.creationDate) AS m, COUNT(*) AS c
+          FROM Images i JOIN ImageInformation ii ON ii.imageid = i.id
+          WHERE i.status = 1 AND YEAR(ii.creationDate) = ${intOf(args.year, 'year')}
+          GROUP BY m ORDER BY m
+        `)
+        if (months.length) lines.push(`${args.year}: ${months.map((row) => `${String(row.m).padStart(2, '0')}/${row.c}`).join(' ')}`)
+      }
+
+      const cameras = await query(`
+        SELECT COALESCE(NULLIF(m.make, ''), '?') AS make, COALESCE(NULLIF(m.model, ''), '?') AS model, COUNT(*) AS c
+        FROM Images i JOIN ImageMetadata m ON m.imageid = i.id
+        WHERE i.status = 1 GROUP BY make, model ORDER BY c DESC LIMIT ${top}
+      `)
+      lines.push('Cameras:')
+      for (const row of cameras) lines.push(`  ${row.c}  ${row.make} ${row.model}`)
+
+      const lenses = await query(`
+        SELECT m.lens AS lens, COUNT(*) AS c FROM Images i JOIN ImageMetadata m ON m.imageid = i.id
+        WHERE i.status = 1 AND m.lens IS NOT NULL AND m.lens <> '' GROUP BY m.lens ORDER BY c DESC LIMIT ${Math.min(top, 8)}
+      `)
+      if (lenses.length) {
+        lines.push('Lenses:')
+        for (const row of lenses) lines.push(`  ${row.c}  ${row.lens}`)
+      }
+
+      const iso = await query(`
+        SELECT m.sensitivity AS iso, COUNT(*) AS c FROM Images i JOIN ImageMetadata m ON m.imageid = i.id
+        WHERE i.status = 1 AND m.sensitivity IS NOT NULL AND m.sensitivity > 0 GROUP BY m.sensitivity ORDER BY c DESC LIMIT ${Math.min(top, 8)}
+      `)
+      if (iso.length) lines.push(`ISO: ${iso.map((row) => `${row.iso} (${row.c})`).join(', ')}`)
+
+      const aperture = await query(`
+        SELECT ROUND(m.aperture, 1) AS f, COUNT(*) AS c FROM Images i JOIN ImageMetadata m ON m.imageid = i.id
+        WHERE i.status = 1 AND m.aperture IS NOT NULL AND m.aperture > 0 GROUP BY f ORDER BY c DESC LIMIT ${Math.min(top, 8)}
+      `)
+      if (aperture.length) lines.push(`Aperture: ${aperture.map((row) => `f/${row.f} (${row.c})`).join(', ')}`)
+
+      const ratings = await query(`
+        SELECT ii.rating AS rating, COUNT(*) AS c FROM Images i JOIN ImageInformation ii ON ii.imageid = i.id
+        WHERE i.status = 1 GROUP BY ii.rating ORDER BY ii.rating
+      `)
+      lines.push(`Ratings: ${ratings.map((row) => `${row.rating < 0 ? 'unrated' : `${row.rating}★`} ${row.c}`).join(' · ')}`)
+
+      const labels = await query(`
+        SELECT t.name, COUNT(*) AS c FROM ImageTags it JOIN Tags t ON t.id = it.tagid
+        WHERE t.name LIKE 'Color Label %' GROUP BY t.name ORDER BY c DESC
+      `)
+      if (labels.length) lines.push(`Color labels: ${labels.map((row) => `${row.name.replace('Color Label ', '')} ${row.c}`).join(' · ')}`)
+      const picks = await query(`
+        SELECT t.name, COUNT(*) AS c FROM ImageTags it JOIN Tags t ON t.id = it.tagid
+        WHERE t.name LIKE 'Pick Label %' GROUP BY t.name ORDER BY c DESC
+      `)
+      if (picks.length) lines.push(`Pick labels: ${picks.map((row) => `${row.name.replace('Pick Label ', '')} ${row.c}`).join(' · ')}`)
+
+      const topTags = await query(`
+        SELECT t.id, t.name, COUNT(*) AS c FROM ImageTags it JOIN Tags t ON t.id = it.tagid
+        WHERE t.name NOT LIKE 'Color Label %' AND t.name NOT LIKE 'Pick Label %'
+          AND t.name NOT IN ('_Digikam_Internal_Tags_', 'Scanned for Faces')
+        GROUP BY t.id, t.name ORDER BY c DESC LIMIT ${top}
+      `)
+      if (topTags.length) {
+        const { byId, pathOf } = await loadTags()
+        lines.push('Top tags:')
+        for (const row of topTags) {
+          const tag = byId.get(Number(row.id))
+          lines.push(`  ${row.c}  ${tag ? pathOf(tag) : row.name}`)
+        }
+      }
+
+      const albums = await query(`
+        SELECT a.id, a.relativePath, a.albumRoot, COUNT(i.id) AS c, COALESCE(SUM(i.fileSize), 0) AS bytes
+        FROM Albums a JOIN Images i ON i.album = a.id AND i.status = 1
+        GROUP BY a.id, a.relativePath, a.albumRoot ORDER BY bytes DESC LIMIT ${top}
+      `)
+      const collections = await loadCollections()
+      if (albums.length) {
+        lines.push('Biggest albums:')
+        for (const row of albums) {
+          const album = collections.albumById.get(Number(row.id))
+          lines.push(`  ${humanBytes(row.bytes)}  ${row.c}  ${album ? album.folder : row.relativePath}`)
+        }
+      }
+
+      const gps = await query(`
+        SELECT COUNT(*) AS c FROM ImagePositions p JOIN Images i ON i.id = p.imageid
+        WHERE i.status = 1 AND p.latitudeNumber IS NOT NULL AND p.longitudeNumber IS NOT NULL
+      `)
+      lines.push(`GPS: ${gps[0].c} of ${Number(images.c) + Number(videos.c)} items have coordinates`)
+      return { text: lines.join('\n') }
+    },
+  })
+
+  function unionFind() {
+    const parent = new Map()
+    const find = (value) => {
+      if (!parent.has(value)) parent.set(value, value)
+      let root = value
+      while (parent.get(root) !== root) root = parent.get(root)
+      while (parent.get(value) !== root) {
+        const next = parent.get(value)
+        parent.set(value, root)
+        value = next
+      }
+      return root
+    }
+    const union = (left, right) => {
+      const a = find(left)
+      const b = find(right)
+      if (a !== b) parent.set(a, b)
+    }
+    return { find, union, groups: () => {
+      const result = new Map()
+      for (const key of parent.keys()) {
+        const root = find(key)
+        if (!result.has(root)) result.set(root, [])
+        result.get(root).push(key)
+      }
+      return [...result.values()].filter((group) => group.length > 1)
+    } }
+  }
+
+  ctx.tools.register({
+    name: 'digikam_duplicates',
+    description: 'Find duplicate and visually similar photos: exact duplicates by file hash, and near-duplicate groups from digiKam similarity data. With imageId it lists items similar to that photo. Read-only; it never deletes anything.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        imageId: { type: 'integer', description: 'Show items similar to this image id.' },
+        threshold: { type: 'number', description: 'Similarity threshold 0-1; defaults to 0.9.' },
+        limit: { type: 'integer', description: 'Maximum groups or similar items, 1-200. Defaults to 20.' },
+        includeExact: { type: 'boolean', description: 'Include exact hash duplicate groups; defaults to true.' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { text: { type: 'string' } },
+        required: ['text'],
+      },
+      render: (_args, value) => [{ type: 'text', text: value.text }],
+    },
+    async execute(args = {}) {
+      const limit = Math.min(Math.max(Number(args.limit ?? 20), 1), 200)
+      const threshold = Math.min(Math.max(Number(args.threshold ?? 0.9), 0), 1)
+      const collections = await loadCollections()
+      const describe = (row) => {
+        const album = collections.albumById.get(Number(row.album))
+        const path = album ? imagePath(album, String(row.name)) : String(row.name)
+        const size = row.width && row.height ? ` ${row.width}x${row.height}` : ''
+        return `#${row.id}${size} ${path}`
+      }
+
+      if (args.imageId != null) {
+        const id = intOf(args.imageId, 'imageId')
+        const rows = await query(`
+          SELECT other AS id, value, algorithm FROM (
+            SELECT imageid2 AS other, value, algorithm FROM ${settings.similarity}.ImageSimilarity WHERE imageid1 = ${id}
+            UNION ALL
+            SELECT imageid1 AS other, value, algorithm FROM ${settings.similarity}.ImageSimilarity WHERE imageid2 = ${id}
+          ) pairs WHERE value >= ${threshold} ORDER BY value DESC LIMIT ${limit}
+        `)
+        if (rows.length === 0) return { text: `No similarity data for #${id} above ${threshold}. Run digiKam → Tools → Maintenance → Similarity scan first.` }
+        const details = await query(`SELECT id, name, album, width, height FROM (SELECT i.id, i.name, i.album, ii.width, ii.height FROM Images i LEFT JOIN ImageInformation ii ON ii.imageid = i.id WHERE i.id IN (${rows.map((row) => Number(row.id)).join(',')})) t`)
+        const byId = new Map(details.map((row) => [Number(row.id), row]))
+        const lines = rows.map((row) => `${Number(row.value).toFixed(3)}  ${describe(byId.get(Number(row.id)) ?? { id: row.id, name: '?', album: 0 })}`)
+        return { text: [`Similar to #${id} (threshold ${threshold}, algorithm ${rows[0].algorithm}):`].concat(lines).join('\n') }
+      }
+
+      const lines = []
+      if (args.includeExact !== false) {
+        const hashes = await query(`
+          SELECT uniqueHash AS hash, COUNT(*) AS c FROM Images
+          WHERE uniqueHash IS NOT NULL AND uniqueHash <> '' AND status = 1
+          GROUP BY uniqueHash HAVING c > 1 ORDER BY c DESC LIMIT ${limit}
+        `)
+        const total = Number((await query(`
+          SELECT COUNT(*) AS c FROM (SELECT uniqueHash FROM Images WHERE uniqueHash IS NOT NULL AND uniqueHash <> '' AND status = 1 GROUP BY uniqueHash HAVING COUNT(*) > 1) g
+        `))[0].c)
+        lines.push(`Exact duplicate groups: ${total || 'none'}`)
+        for (const hash of hashes) {
+          const rows = await query(`SELECT i.id, i.name, i.album, ii.width, ii.height FROM Images i LEFT JOIN ImageInformation ii ON ii.imageid = i.id WHERE i.uniqueHash = ${lit(hash.hash)} AND i.status = 1 ORDER BY ii.width DESC, i.id`)
+          lines.push(`  ${hash.c}x: ${rows.map(describe).join(' | ')}`)
+        }
+      }
+
+      const pairs = await query(`SELECT imageid1, imageid2, algorithm, value FROM ${settings.similarity}.ImageSimilarity WHERE value >= ${threshold} ORDER BY value DESC LIMIT 20000`)
+      if (pairs.length === 0) {
+        lines.push(`Near-duplicate groups: no similarity data (threshold ${threshold}). Run digiKam → Tools → Maintenance → Similarity scan to build it.`)
+        return { text: lines.join('\n') }
+      }
+      const byAlgorithm = new Map()
+      for (const pair of pairs) {
+        const algorithm = Number(pair.algorithm ?? 0)
+        if (!byAlgorithm.has(algorithm)) byAlgorithm.set(algorithm, unionFind())
+        byAlgorithm.get(algorithm).union(Number(pair.imageid1), Number(pair.imageid2))
+      }
+      for (const [algorithm, sets] of byAlgorithm) {
+        const groups = sets.groups().sort((left, right) => right.length - left.length).slice(0, limit)
+        if (groups.length === 0) continue
+        const ids = [...new Set(groups.flat())]
+        const details = await query(`SELECT i.id, i.name, i.album, ii.width, ii.height, ii.rating FROM Images i LEFT JOIN ImageInformation ii ON ii.imageid = i.id WHERE i.id IN (${ids.join(',')})`)
+        const byId = new Map(details.map((row) => [Number(row.id), row]))
+        lines.push(`Similar groups (algorithm ${algorithm}, threshold ${threshold}): ${groups.length}`)
+        for (const group of groups) {
+          const rows = group.map((id) => byId.get(id)).filter(Boolean).sort((left, right) => (right.width ?? 0) * (right.height ?? 0) - (left.width ?? 0) * (left.height ?? 0))
+          lines.push(`  ${group.length}x: ${rows.map(describe).join(' | ')}`)
+        }
+      }
+      return { text: lines.join('\n') }
+    },
+  })
+
+  async function restoreDatabase(file, database) {
+    const client = resolveClient()
+    if (!client) throw new Error('mariadb client not found')
+    await new Promise((resolve, reject) => {
+      const child = spawn(client, clientArgs(database), {
+        env: { ...process.env, MYSQL_PWD: settings.password },
+        stdio: ['pipe', 'ignore', 'pipe'],
+      })
+      let stderr = ''
+      child.stderr.setEncoding('utf8')
+      child.stderr.on('data', (chunk) => { if (stderr.length < 4000) stderr += chunk })
+      child.on('error', reject)
+      child.on('close', (code) => {
+        if (code === 0) resolve()
+        else reject(new Error(`restore failed (exit ${code}): ${stderr.trim()}`))
+      })
+      const stream = createReadStream(file)
+      stream.on('error', reject)
+      stream.pipe(child.stdin)
+    })
+  }
+
+  ctx.tools.register({
+    name: 'digikam_maintenance',
+    description: 'Maintain the digiKam databases: checks and table sizes, thumbnail cleanup (orphans, stale, full clear), and core/thumbs/faces/similarity backups with listing, pruning and restore. Writes are dry-run unless confirm: true; restore and thumbnail clears need a quit digiKam.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['dbcheck', 'thumbs_report', 'thumbs_prune', 'thumbs_clear', 'backup_create', 'backup_list', 'backup_prune', 'backup_restore'],
+          description: 'Maintenance operation.',
+        },
+        database: { type: 'string', enum: ['core', 'thumbnails', 'faces', 'similarity'], description: 'Schema for backup actions; defaults to core.' },
+        file: { type: 'string', description: 'Backup file path for backup_restore.' },
+        keep: { type: 'integer', description: 'How many newest backups to keep for backup_prune; defaults to 5.' },
+        stale: { type: 'boolean', description: 'thumbs_prune: also delete thumbnails older than their image.' },
+        dryRun: { type: 'boolean', description: 'Preview only; defaults to true.' },
+        confirm: { type: 'boolean', description: 'Must be true for destructive actions.' },
+        allowWhileRunning: { type: 'boolean', description: 'Allow writes while digiKam is running.' },
+      },
+      required: ['action'],
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { text: { type: 'string' } },
+        required: ['text'],
+      },
+      render: (_args, value) => [{ type: 'text', text: value.text }],
+    },
+    async execute(args = {}) {
+      const action = String(args.action ?? '')
+      const schemaName = { core: settings.database, thumbnails: settings.thumbnails, faces: settings.faces, similarity: settings.similarity }[args.database ?? 'core']
+      const dryRun = args.dryRun !== false
+
+      if (action === 'dbcheck') {
+        const sizes = await query(`
+          SELECT table_schema AS db, COUNT(*) AS tables, ROUND(SUM(data_length + index_length) / 1024 / 1024, 1) AS mb
+          FROM information_schema.tables
+          WHERE table_schema IN (${[settings.database, settings.thumbnails, settings.faces, settings.similarity].map(lit).join(',')})
+          GROUP BY table_schema ORDER BY mb DESC
+        `)
+        const biggest = await query(`
+          SELECT table_schema AS db, table_name AS name, table_rows AS rows_est, ROUND((data_length + index_length) / 1024 / 1024, 1) AS mb
+          FROM information_schema.tables
+          WHERE table_schema IN (${[settings.database, settings.thumbnails].map(lit).join(',')})
+          ORDER BY mb DESC LIMIT 8
+        `)
+        const checks = await query(`CHECK TABLE Images, ImageInformation, ImageTags, Tags, Albums, AlbumRoots`)
+        const server = await query(`SHOW VARIABLES WHERE Variable_name IN ('version', 'max_allowed_packet', 'innodb_buffer_pool_size')`)
+        const uptime = await query(`SHOW GLOBAL STATUS LIKE 'Uptime'`)
+        const counts = (await query(`
+          SELECT (SELECT COUNT(*) FROM Images) AS images,
+                 (SELECT COUNT(*) FROM ImageInformation) AS information,
+                 (SELECT COUNT(*) FROM ImageTags) AS tagLinks,
+                 (SELECT COUNT(*) FROM ImagePositions) AS positions
+        `))[0]
+        const thumbs = (await query(`
+          SELECT (SELECT COUNT(*) FROM ${settings.thumbnails}.Thumbnails) AS thumbs,
+                 (SELECT COUNT(*) FROM ${settings.thumbnails}.Thumbnails t LEFT JOIN Images i ON i.id = t.id WHERE i.id IS NULL) AS orphanThumbs
+        `))[0]
+        const lines = ['Database sizes:']
+        for (const row of sizes) lines.push(`  ${row.db}: ${row.tables} tables, ${row.mb} MB`)
+        lines.push('Biggest tables:')
+        for (const row of biggest) lines.push(`  ${row.db}.${row.name}: ~${row.rows_est} rows, ${row.mb} MB`)
+        lines.push(`Counts: ${counts.images} images, ${counts.information} metadata rows, ${counts.tagLinks} tag links, ${counts.positions} positions`)
+        lines.push(`Thumbnails: ${thumbs.thumbs} rows, ${thumbs.orphanThumbs} orphan(s)`)
+        const bad = checks.filter((row) => String(row.Msg_type ?? '').toLowerCase() !== 'status' || String(row.Msg_text ?? '').toLowerCase() !== 'ok')
+        lines.push(bad.length ? `CHECK TABLE problems: ${bad.map((row) => `${row.Table} ${row.Msg_text}`).join('; ')}` : 'CHECK TABLE: all checked tables OK')
+        const vars = new Map(server.map((row) => [row.Variable_name, row.Value]))
+        lines.push(`Server: MariaDB ${vars.get('version')}, max_allowed_packet ${vars.get('max_allowed_packet')}, buffer pool ${vars.get('innodb_buffer_pool_size')}, uptime ${uptime[0]?.Value ?? '?'} s`)
+        return { text: lines.join('\n') }
+      }
+
+      if (action === 'thumbs_report' || action === 'thumbs_prune' || action === 'thumbs_clear') {
+        const row = (await query(`
+          SELECT COUNT(*) AS total,
+                 SUM(CASE WHEN i.id IS NULL THEN 1 ELSE 0 END) AS orphans,
+                 SUM(CASE WHEN i.id IS NOT NULL AND t.modificationDate < i.modificationDate THEN 1 ELSE 0 END) AS stale,
+                 ROUND(SUM(LENGTH(t.data)) / 1024 / 1024, 1) AS mb
+          FROM ${settings.thumbnails}.Thumbnails t LEFT JOIN Images i ON i.id = t.id
+        `))[0]
+        const report = `Thumbnails: ${row.total} rows, ${row.mb ?? 0} MB of data, ${row.orphans ?? 0} orphan(s), ${row.stale ?? 0} stale`
+        if (action === 'thumbs_report') return { text: report }
+        if (action !== 'thumbs_clear' && !dryRun && (await digikamRunning()) && args.allowWhileRunning !== true) {
+          throw new Error('digiKam is running. Quit it or pass allowWhileRunning: true.')
+        }
+        if (action === 'thumbs_clear') {
+          if (dryRun) return { text: `${report}\nDRY RUN — would TRUNCATE the thumbnails table. Re-run with confirm: true; digiKam regenerates them.` }
+          if (args.confirm !== true) throw new Error('thumbs_clear needs confirm: true')
+          if ((await digikamRunning()) && args.allowWhileRunning !== true) throw new Error('digiKam is running. Quit it or pass allowWhileRunning: true.')
+          await exec(`TRUNCATE TABLE ${settings.thumbnails}.Thumbnails`)
+          return { text: 'Thumbnails table cleared; digiKam will regenerate thumbnails as needed.' }
+        }
+        const statements = []
+        if (action === 'thumbs_prune' || (row.orphans ?? 0) > 0) {
+          statements.push(`DELETE t FROM ${settings.thumbnails}.Thumbnails t LEFT JOIN Images i ON i.id = t.id WHERE i.id IS NULL;`)
+        }
+        if (args.stale === true) {
+          statements.push(`DELETE t FROM ${settings.thumbnails}.Thumbnails t JOIN Images i ON i.id = t.id WHERE t.modificationDate < i.modificationDate;`)
+        }
+        if (dryRun) return { text: `${report}\nDRY RUN — would delete orphans${args.stale === true ? ' and stale thumbnails' : ''}. Re-run with confirm: true.` }
+        if (args.confirm !== true) throw new Error('a real change needs confirm: true')
+        await exec(statements.join('\n'))
+        return { text: `${report}\nDeleted orphan thumbnails${args.stale === true ? ' and stale thumbnails' : ''}.` }
+      }
+
+      if (action === 'backup_list') {
+        const files = await listBackups()
+        if (files.length === 0) return { text: `No backups in ${settings.backupDir}.` }
+        return { text: [`Backups in ${settings.backupDir}:`].concat(files.map((file) => `  ${file.name}  ${humanBytes(file.size)}  ${file.mtime}`)).join('\n') }
+      }
+
+      if (action === 'backup_create') {
+        const backup = await backupDatabase(schemaName)
+        return { text: `Backup written: ${backup.file} (${humanBytes(backup.bytes)})` }
+      }
+
+      if (action === 'backup_prune') {
+        const keep = Math.max(Number(args.keep ?? 5), 1)
+        const files = await listBackups()
+        const remove = files.slice(keep)
+        if (remove.length === 0) return { text: `Nothing to prune; ${files.length} backup(s) present, keep ${keep}.` }
+        if (dryRun) return { text: `DRY RUN — would delete ${remove.length} old backup(s): ${remove.map((file) => file.name).join(', ')}` }
+        if (args.confirm !== true) throw new Error('backup_prune needs confirm: true')
+        for (const file of remove) await unlink(file.path)
+        return { text: `Deleted ${remove.length} old backup(s); kept newest ${keep}.` }
+      }
+
+      if (action === 'backup_restore') {
+        const file = String(args.file ?? '')
+        if (!file) throw new Error('backup_restore needs file')
+        await stat(file)
+        if (dryRun) return { text: `DRY RUN — would restore ${file} into ${schemaName}. This REPLACES the schema content. Re-run with confirm: true.` }
+        if (args.confirm !== true) throw new Error('backup_restore needs confirm: true')
+        if ((await digikamRunning()) && args.allowWhileRunning !== true) throw new Error('quit digiKam before restoring a database (or pass allowWhileRunning: true)')
+        await restoreDatabase(file, schemaName)
+        return { text: `Restored ${file} into ${schemaName}. Restart digiKam and run a rescan.` }
+      }
+
+      throw new Error('unknown action')
+    },
+  })
+
+  async function listBackups() {
+    let names
+    try {
+      names = await readdir(settings.backupDir)
+    } catch {
+      return []
+    }
+    const files = []
+    for (const name of names.filter((entry) => entry.endsWith('.sql'))) {
+      try {
+        const info = await stat(join(settings.backupDir, name))
+        files.push({ name, path: join(settings.backupDir, name), size: info.size, mtime: info.mtime.toISOString().replace('T', ' ').slice(0, 19), time: info.mtimeMs })
+      } catch { /* raced deletion */ }
+    }
+    return files.sort((left, right) => right.time - left.time)
+  }
+
+  ctx.tools.register({
+    name: 'digikam_geo',
+    description: 'Work with GPS data: list photos in a map area or near a point, summarize coverage and hotspots, and set or clear coordinates for selected photos. Writes are dry-run unless confirm: true.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['list', 'summary', 'set'], description: 'Operation; defaults to list.' },
+        latMin: { type: 'number', description: 'South bound.' },
+        latMax: { type: 'number', description: 'North bound.' },
+        lonMin: { type: 'number', description: 'West bound.' },
+        lonMax: { type: 'number', description: 'East bound.' },
+        hasGps: { type: 'boolean', description: 'true for items with coordinates, false for items without.' },
+        imageId: { type: 'integer', description: 'Reference image for near: list items within radiusKm.' },
+        radiusKm: { type: 'number', description: 'Radius in kilometres for near.' },
+        lat: { type: 'number', description: 'Latitude to write for action set.' },
+        lon: { type: 'number', description: 'Longitude to write for action set.' },
+        clearGps: { type: 'boolean', description: 'For set: remove coordinates instead of writing them.' },
+        imageIds: { type: 'array', items: { type: 'integer' }, description: 'Explicit image ids for action set.' },
+        filter: { type: 'object', additionalProperties: false, description: 'Selection filter for action set, same fields as digikam_search.', properties: { ...selectionParameters } },
+        limit: { type: 'integer', description: 'Maximum rows, 1-500. Defaults to 50.' },
+        offset: { type: 'integer', description: 'Rows to skip for paging.' },
+        dryRun: { type: 'boolean', description: 'Preview only; defaults to true.' },
+        confirm: { type: 'boolean', description: 'Must be true for action set.' },
+        allowWhileRunning: { type: 'boolean', description: 'Write even though digiKam is running.' },
+        backup: { type: 'boolean', description: 'Back up the core schema first; defaults to true.' },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { text: { type: 'string' } },
+        required: ['text'],
+      },
+      render: (_args, value) => [{ type: 'text', text: value.text }],
+    },
+    async execute(args = {}) {
+      const action = String(args.action ?? 'list')
+      if (action === 'summary') {
+        const coverage = (await query(`
+          SELECT
+            (SELECT COUNT(*) FROM Images WHERE status = 1) AS total,
+            (SELECT COUNT(*) FROM ImagePositions p JOIN Images i ON i.id = p.imageid
+              WHERE i.status = 1 AND p.latitudeNumber IS NOT NULL AND p.longitudeNumber IS NOT NULL) AS withGps
+        `))[0]
+        const bounds = (await query(`
+          SELECT MIN(latitudeNumber) AS minLat, MAX(latitudeNumber) AS maxLat,
+                 MIN(longitudeNumber) AS minLon, MAX(longitudeNumber) AS maxLon
+          FROM ImagePositions WHERE latitudeNumber IS NOT NULL AND longitudeNumber IS NOT NULL
+        `))[0]
+        const cells = await query(`
+          SELECT ROUND(latitudeNumber) AS lat, ROUND(longitudeNumber) AS lon, COUNT(*) AS c
+          FROM ImagePositions WHERE latitudeNumber IS NOT NULL AND longitudeNumber IS NOT NULL
+          GROUP BY lat, lon ORDER BY c DESC LIMIT 10
+        `)
+        const lines = [
+          `GPS coverage: ${coverage.withGps} of ${coverage.total} items (${(100 * coverage.withGps / Math.max(coverage.total, 1)).toFixed(1)}%)`,
+          bounds.minLat != null ? `Bounds: ${bounds.minLat}..${bounds.maxLat} lat, ${bounds.minLon}..${bounds.maxLon} lon` : 'Bounds: no coordinates',
+          'Hotspots (1° cells):',
+        ]
+        for (const cell of cells) lines.push(`  ${cell.lat}, ${cell.lon}: ${cell.c}`)
+        return { text: lines.join('\n') }
+      }
+
+      if (action === 'list') {
+        const limit = Math.min(Math.max(Number(args.limit ?? 50), 1), 500)
+        const offset = Math.max(Number(args.offset ?? 0), 0)
+        const filter = { ...(args.filter ?? {}), limit, offset }
+        for (const key of ['latMin', 'latMax', 'lonMin', 'lonMax', 'hasGps']) {
+          if (args[key] !== undefined) filter[key] = args[key]
+        }
+        if (args.imageId != null && args.radiusKm != null) {
+          const origin = (await query(`SELECT latitudeNumber AS lat, longitudeNumber AS lon FROM ImagePositions WHERE imageid = ${intOf(args.imageId, 'imageId')}`))[0]
+          if (!origin || origin.lat == null) throw new Error(`image #${args.imageId} has no GPS coordinates`)
+          const km = Number(args.radiusKm)
+          const dLat = km / 111.0
+          const dLon = km / (111.0 * Math.max(Math.cos(Number(origin.lat) * Math.PI / 180), 0.01))
+          filter.latMin = Number(origin.lat) - dLat
+          filter.latMax = Number(origin.lat) + dLat
+          filter.lonMin = Number(origin.lon) - dLon
+          filter.lonMax = Number(origin.lon) + dLon
+          filter.hasGps = true
+        }
+        const { rows, collections, tagsByImage } = await selectImages(filter, limit, offset)
+        if (rows.length === 0) return { text: 'No matching items.' }
+        const positions = await query(`SELECT imageid, latitudeNumber AS lat, longitudeNumber AS lon FROM ImagePositions WHERE imageid IN (${rows.map((row) => Number(row.id)).join(',')})`)
+        const byId = new Map(positions.map((row) => [Number(row.imageid), row]))
+        const lines = rows.map((row) => {
+          const position = byId.get(Number(row.id))
+          return `${describeRow(row, collections, tagsByImage)}  @${position?.lat ?? '?'},${position?.lon ?? '?'}`
+        })
+        return { text: lines.join('\n') }
+      }
+
+      if (action !== 'set') throw new Error('unknown action')
+      const dryRun = args.dryRun !== false
+      if (!dryRun && (await digikamRunning()) && args.allowWhileRunning !== true) throw new Error('digiKam is running. Quit it or pass allowWhileRunning: true.')
+      if (!dryRun && args.confirm !== true) throw new Error('a real change needs confirm: true')
+      let ids
+      if (Array.isArray(args.imageIds) && args.imageIds.length) {
+        ids = args.imageIds.map((id) => intOf(id, 'imageId'))
+      } else if (args.filter) {
+        const { where } = await buildFilter(args.filter)
+        const rows = await query(`SELECT i.id FROM Images i LEFT JOIN ImageInformation ii ON ii.imageid = i.id WHERE ${where} ORDER BY i.id LIMIT 5001`)
+        if (rows.length > 5000) throw new Error('the filter selects more than 5000 images; narrow it')
+        ids = rows.map((row) => Number(row.id))
+      } else {
+        throw new Error('set needs imageIds or filter')
+      }
+      if (ids.length === 0) throw new Error('no images match')
+      const summary = args.clearGps === true
+        ? `clear GPS on ${ids.length} image(s)`
+        : `set GPS ${args.lat},${args.lon} on ${ids.length} image(s)`
+      if (args.clearGps !== true) {
+        if (args.lat == null || args.lon == null) throw new Error('set needs lat and lon (or clearGps: true)')
+        if (!Number.isFinite(Number(args.lat)) || !Number.isFinite(Number(args.lon))) throw new Error('lat and lon must be numbers')
+      }
+      if (dryRun) return { text: `DRY RUN — would ${summary}. Re-run with confirm: true.` }
+      const backup = args.backup === false ? null : await backupDatabase(settings.database)
+      const statements = []
+      if (args.clearGps === true) {
+        statements.push(`DELETE FROM ImagePositions WHERE imageid IN (${ids.join(',')});`)
+      } else {
+        const values = ids.map((id) => `(${id}, ${Number(args.lat)}, ${Number(args.lon)}, ${lit(String(args.lat))}, ${lit(String(args.lon))}, NULL)`).join(',')
+        statements.push(`INSERT INTO ImagePositions (imageid, latitudeNumber, longitudeNumber, latitude, longitude, altitude) VALUES ${values}
+          ON DUPLICATE KEY UPDATE latitudeNumber = VALUES(latitudeNumber), longitudeNumber = VALUES(longitudeNumber), latitude = VALUES(latitude), longitude = VALUES(longitude);`)
+      }
+      await exec(`START TRANSACTION;\n${statements.join('\n')}\nCOMMIT;`)
+      return { text: [`Done: ${summary}.`, backup ? `Backup: ${backup.file}` : 'Backup skipped.'].join('\n') }
+    },
+  })
+
+  const MEDIA_EXTENSIONS = new Set(['jpg', 'jpeg', 'png', 'gif', 'bmp', 'tif', 'tiff', 'heic', 'heif', 'webp', 'avif', 'dng', 'cr2', 'cr3', 'nef', 'arw', 'raf', 'orf', 'rw2', 'srw', 'pef', 'x3f', 'mov', 'mp4', 'm4v', 'avi', 'mkv', 'wmv', 'mts', 'm2ts', '3gp', 'webm', 'mpeg', 'mpg', 'vob'])
+
+  async function walkMediaFiles(rootPath, files, counter, cap = 200000) {
+    let entries
+    try {
+      entries = await readdir(rootPath, { withFileTypes: true })
+    } catch {
+      return
+    }
+    for (const entry of entries) {
+      if (counter.count >= cap) return
+      if (entry.name.startsWith('.')) continue
+      const full = join(rootPath, entry.name)
+      if (entry.isDirectory()) {
+        await walkMediaFiles(full, files, counter, cap)
+      } else if (entry.isFile()) {
+        counter.count += 1
+        const extension = entry.name.split('.').pop()?.toLowerCase() ?? ''
+        if (MEDIA_EXTENSIONS.has(extension)) files.push(full)
+      }
+    }
+  }
+
+  async function sipsResize(file, maxSize) {
+    return new Promise((resolve) => {
+      const child = spawn('sips', ['-Z', String(maxSize), file], { stdio: 'ignore' })
+      child.on('error', () => resolve(false))
+      child.on('close', (code) => resolve(code === 0))
+    })
+  }
+
+  ctx.tools.register({
+    name: 'digikam_files',
+    description: 'Compare the collection with the files on disk and export images: list media files on disk that are not in digiKam yet, or copy selected photos to a folder, optionally resized. Needs the collection disk mounted.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['new_on_disk', 'export'], description: 'Operation.' },
+        outputDir: { type: 'string', description: 'Export destination directory (absolute path).' },
+        maxSize: { type: 'integer', description: 'Export: resize the longest side to this many pixels with sips.' },
+        flat: { type: 'boolean', description: 'Export: put all copies in one folder; defaults to true.' },
+        imageIds: { type: 'array', items: { type: 'integer' }, description: 'Export these image ids.' },
+        filter: { type: 'object', additionalProperties: false, description: 'Export selection filter, same fields as digikam_search.', properties: { ...selectionParameters } },
+        limit: { type: 'integer', description: 'Maximum items to export or show, 1-500. Defaults to 100.' },
+        dryRun: { type: 'boolean', description: 'Preview only; defaults to true.' },
+        confirm: { type: 'boolean', description: 'Must be true for a real export.' },
+      },
+      required: ['action'],
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { text: { type: 'string' } },
+        required: ['text'],
+      },
+      render: (_args, value) => [{ type: 'text', text: value.text }],
+    },
+    async execute(args = {}) {
+      const action = String(args.action ?? '')
+      const collections = await loadCollections()
+      if (action === 'new_on_disk') {
+        const mounted = collections.roots.filter((root) => root.mounted)
+        if (mounted.length === 0) return { text: 'No collection root is mounted; connect the disk and retry.' }
+        const known = new Set()
+        for (const row of await query('SELECT i.id, i.name, i.album FROM Images i WHERE i.status = 1')) {
+          const album = collections.albumById.get(Number(row.album))
+          if (album) known.add(imagePath(album, String(row.name)))
+        }
+        const files = []
+        const counter = { count: 0 }
+        for (const root of mounted) await walkMediaFiles(root.base, files, counter)
+        const onDisk = new Set(files)
+        const newFiles = files.filter((file) => !known.has(file))
+        const missing = []
+        for (const path of known) {
+          const album = collections.albums.find((entry) => path.startsWith(`${entry.folder.replace(/\/+$/, '')}/`))
+          if (!album || !album.root?.mounted) continue
+          if (!onDisk.has(path)) missing.push(path)
+        }
+        const limit = Math.min(Math.max(Number(args.limit ?? 20), 1), 500)
+        const lines = [
+          `Scanned ${counter.count} file(s) under ${mounted.length} mounted root(s): ${files.length} media file(s).`,
+          `In database: ${known.size}; newest database paths may live on unmounted roots.`,
+          `New on disk (not imported): ${newFiles.length}`,
+        ]
+        for (const file of newFiles.slice(0, limit)) lines.push(`  ${file}`)
+        if (newFiles.length > limit) lines.push(`  … ${newFiles.length - limit} more`)
+        lines.push(`Listed in database but missing on disk: ${missing.length}`)
+        for (const file of missing.slice(0, limit)) lines.push(`  ${file}`)
+        if (missing.length > limit) lines.push(`  … ${missing.length - limit} more`)
+        return { text: lines.join('\n') }
+      }
+
+      if (action !== 'export') throw new Error('unknown action')
+      const outputDir = String(args.outputDir ?? '').trim()
+      if (!outputDir) throw new Error('export needs outputDir')
+      const limit = Math.min(Math.max(Number(args.limit ?? 100), 1), 500)
+      let rows
+      let tagsByImage = new Map()
+      if (Array.isArray(args.imageIds) && args.imageIds.length) {
+        const ids = args.imageIds.slice(0, limit).map((id) => intOf(id, 'imageId'))
+        rows = await query(`SELECT i.id, i.name, i.album, i.fileSize, ii.creationDate FROM Images i LEFT JOIN ImageInformation ii ON ii.imageid = i.id WHERE i.id IN (${ids.join(',')}) ORDER BY ii.creationDate DESC`)
+      } else if (args.filter) {
+        const selection = await selectImages(args.filter, limit + 1)
+        rows = selection.rows
+        tagsByImage = selection.tagsByImage
+        if (rows.length > limit) rows = rows.slice(0, limit)
+      } else {
+        throw new Error('export needs imageIds or filter')
+      }
+      if (rows.length === 0) return { text: 'No matching items to export.' }
+      const plan = []
+      for (const row of rows) {
+        const album = collections.albumById.get(Number(row.album))
+        if (!album) continue
+        const source = imagePath(album, String(row.name))
+        if (!existsSync(source)) { plan.push({ row, source, missing: true }); continue }
+        plan.push({ row, source, album, missing: false })
+      }
+      const present = plan.filter((entry) => !entry.missing)
+      const missingCount = plan.length - present.length
+      const preview = present.slice(0, 10).map((entry) => `  ${entry.source} → ${outputDir}/${entry.row.name}`)
+      const lines = [`${present.length} file(s) ready to export to ${outputDir}${missingCount ? `, ${missingCount} missing on disk` : ''}`].concat(preview)
+      if (present.length > 10) lines.push(`  … ${present.length - 10} more`)
+      if (args.dryRun !== false) return { text: lines.concat('DRY RUN — re-run with confirm: true and dryRun: false to copy.').join('\n') }
+      if (args.confirm !== true) throw new Error('a real export needs confirm: true')
+      await mkdir(outputDir, { recursive: true })
+      let copied = 0
+      const failures = []
+      for (const entry of present) {
+        let name = String(entry.row.name)
+        let target = join(outputDir, name)
+        let suffix = 1
+        while (existsSync(target)) {
+          const dot = name.lastIndexOf('.')
+          target = join(outputDir, dot > 0 ? `${name.slice(0, dot)}-${suffix}${name.slice(dot)}` : `${name}-${suffix}`)
+          suffix += 1
+        }
+        try {
+          await copyFile(entry.source, target)
+          if (args.maxSize) {
+            const ok = await sipsResize(target, Math.max(Number(args.maxSize), 16))
+            if (!ok) failures.push(`${name}: sips resize failed`)
+          }
+          copied += 1
+        } catch (error) {
+          failures.push(`${name}: ${error.message}`)
+        }
+      }
+      const result = [`Exported ${copied} of ${present.length} file(s) to ${outputDir}.`]
+      if (missingCount) result.push(`${missingCount} file(s) were missing on disk and skipped.`)
+      if (failures.length) result.push(`Failures: ${failures.slice(0, 10).join('; ')}`)
+      return { text: result.join('\n') }
     },
   })
 
@@ -955,18 +2080,7 @@ export function apply(ctx, rawConfig) {
           type: 'object',
           additionalProperties: false,
           description: 'Select images with the same filters as digikam_search (update_metadata only).',
-          properties: {
-            query: { type: 'string' },
-            album: { type: 'string' },
-            tag: { type: 'string' },
-            ratingMin: { type: 'integer' },
-            ratingMax: { type: 'integer' },
-            from: { type: 'string' },
-            to: { type: 'string' },
-            media: { type: 'string', enum: ['all', 'image', 'video'] },
-            untagged: { type: 'boolean' },
-            includeHidden: { type: 'boolean' },
-          },
+          properties: { ...selectionParameters },
         },
         set: {
           type: 'object',

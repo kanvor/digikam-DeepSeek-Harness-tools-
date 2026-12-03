@@ -1,11 +1,18 @@
 {
   "name": "@local/digikam-tools",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
-  "description": "DeepSeek Harness tools for a digiKam library in MariaDB: search, inspect, health-check and repair",
+  "description": "DeepSeek Harness tools for a digiKam library in MariaDB: search, inspect, people, tags, duplicates, stats, geo, files, maintenance and repairs",
   "license": "MIT",
-  "keywords": ["deepseek-harness", "dsh", "digikam", "mariadb", "photo", "tools"],
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "digikam",
+    "mariadb",
+    "photo",
+    "tools"
+  ],
   "repository": {
     "type": "git",
     "url": "https://github.com/kanvor/digikam-DeepSeek-Harnes-tools-.git"

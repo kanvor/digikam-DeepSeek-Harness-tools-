@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Nástroje pre digiKam",
-    "description": "Čítanie a opravy lokálnej knižnice digiKam v MariaDB: hľadanie fotiek a videí podľa názvu, albumu, štítku, hodnotenia alebo dátumu, detail jednej položky, zoznam štítkov a albumov, kontrola integrity a chránené opravy so zálohou. Bez potvrdenia mení iba čítanie."
+    "description": "Čítanie a opravy lokálnej knižnice digiKam v MariaDB: hľadanie podľa názvu, albumu, štítku, hodnotenia, dátumu, fotoaparátu, objektívu, ISO, clony alebo GPS; detail položky; správa štítkov; ľudia, albumy, duplicity a štatistiky; geotagy, súbory na disku, export, miniatúry a zálohy; kontrola integrity a chránené opravy. Bez potvrdenia iba čítanie."
   }
 }
