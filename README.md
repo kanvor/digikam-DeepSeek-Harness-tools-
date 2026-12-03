@@ -84,8 +84,12 @@ alebo ho doplň ako `password` do konfigurácie pluginu. Voliteľné kľúče:
 
 - Číta digiKam schému 9.x: `Images`, `ImageInformation`, `Albums`, `AlbumRoots`, `Tags`, `TagsTree`,
   `ImageTags`, `ImageComments`, `ImageMetadata`, `ImagePositions`, `ImageCopyright`, `VideoMetadata`…
-- Cesta k albumu sa skladá z `AlbumRoots` (lokálny koreň = `specificPath`, výmenný = `/Volumes/<label>`)
-  a `Albums.relativePath`; odpojený disk sa hlási ako nepripojený, nie ako 54-tisíc chýbajúcich súborov.
+- Cesta k albumu sa skladá z `AlbumRoots` (lokálny koreň = `specificPath`, výmenný = pripojený zväzok
+  + `specificPath`) a `Albums.relativePath`; pripojený zväzok sa hľadá podľa `label=` v `identifier`
+  a skúša `/Volumes/<label>`, `/media/...`, `/run/media/...`. Odpojený disk sa hlási ako nepripojený,
+  nie ako 54-tisíc chýbajúcich súborov.
+- Porovnávanie ciest je Unicode-normalizované (NFC), takže diakritika v názvoch (napr. `plaveč`) sedí.
+- `digikam_files new_on_disk` označí aj súbory, ktoré vyzerajú ako Synology `_Conflict` kópie.
 - Farba a pick label sú v digiKam interné štítky (`Color Label …`, `Pick Label …`), nástroj ich tak aj zapisuje.
 - Štítky sa pri hľadaní rozbaľujú cez closure tabuľku `TagsTree`; zmena stromu ju prestaví.
 - Podobnosť sa číta z `digikam_similarity.ImageSimilarity`; ak je prázdna, treba v digiKam spustiť

@@ -214,9 +214,10 @@ export function apply(ctx, rawConfig) {
     }))
     const rootById = new Map(roots.map((root) => [root.id, root]))
     for (const root of roots) {
-      const base = root.type === 1 ? root.specificPath : `/Volumes/${root.label}`
-      root.base = base
-      root.mounted = base !== '' && existsSync(base)
+      const resolved = resolveRoot(root)
+      root.base = resolved.base
+      root.mount = resolved.mount
+      root.mounted = resolved.mount !== '' && existsSync(resolved.mount)
     }
     for (const album of albums) {
       const root = rootById.get(album.rootId)
@@ -225,6 +226,29 @@ export function apply(ctx, rawConfig) {
     }
     const albumById = new Map(albums.map((album) => [album.id, album]))
     return { roots, albums, albumById, rootById }
+  }
+
+  function resolveRoot(root) {
+    if (root.type === 1) return { base: root.specificPath, mount: root.specificPath }
+    if (root.specificPath.startsWith('/') && existsSync(root.specificPath)) return { base: root.specificPath, mount: root.specificPath }
+    const labels = []
+    const match = /label=([^&]+)/.exec(root.identifier ?? '')
+    if (match) {
+      try { labels.push(decodeURIComponent(match[1])) } catch { labels.push(match[1]) }
+    }
+    if (root.label) labels.push(root.label)
+    const user = process.env.USER ?? ''
+    let mount = ''
+    for (const label of labels) {
+      const candidates = [`/Volumes/${label}`, `/media/${label}`, `/media/${user}/${label}`, `/run/media/${user}/${label}`]
+      for (const candidate of candidates) {
+        if (candidate && existsSync(candidate)) { mount = candidate; break }
+      }
+      if (mount) break
+    }
+    if (!mount) mount = labels.length ? `/Volumes/${labels[0]}` : ''
+    const relative = root.specificPath === '/' ? '' : root.specificPath
+    return { base: mount.replace(/\/+$/, '') + relative, mount }
   }
 
   function albumFolder(root, album) {
@@ -693,13 +717,13 @@ export function apply(ctx, rawConfig) {
       const collections = await loadCollections()
       let imageId = args.imageId != null ? intOf(args.imageId, 'imageId') : null
       if (imageId == null) {
-        const target = String(args.path).replace(/\/+$/, '')
+        const target = nfc(String(args.path)).replace(/\/+$/, '')
         const matches = collections.albums
-          .filter((album) => target === album.folder || target.startsWith(`${album.folder.replace(/\/+$/, '')}/`))
+          .filter((album) => target === nfc(album.folder) || target.startsWith(`${nfc(album.folder).replace(/\/+$/, '')}/`))
           .sort((left, right) => right.folder.length - left.folder.length)
         if (matches.length === 0) throw new Error(`path ${args.path} is not inside a known digiKam album`)
         const album = matches[0]
-        const fileName = target.slice(album.folder.replace(/\/+$/, '').length + 1)
+        const fileName = target.slice(nfc(album.folder).replace(/\/+$/, '').length + 1)
         const row = await query(`SELECT id FROM Images WHERE album = ${album.id} AND name = ${lit(fileName)} LIMIT 1`)
         if (row.length === 0) throw new Error(`no image named ${fileName} in album ${album.folder}`)
         imageId = Number(row[0].id)
@@ -1111,6 +1135,10 @@ export function apply(ctx, rawConfig) {
       return { text: [`People under ${pathOf(root)} (${people.length}):`].concat(lines).join('\n') }
     },
   })
+
+  function nfc(value) {
+    return String(value).normalize('NFC')
+  }
 
   function humanBytes(bytes) {
     const value = Number(bytes ?? 0)
@@ -1764,24 +1792,20 @@ export function apply(ctx, rawConfig) {
         const known = new Set()
         for (const row of await query('SELECT i.id, i.name, i.album FROM Images i WHERE i.status = 1')) {
           const album = collections.albumById.get(Number(row.album))
-          if (album) known.add(imagePath(album, String(row.name)))
+          if (album) known.add(nfc(imagePath(album, String(row.name))))
         }
         const files = []
         const counter = { count: 0 }
         for (const root of mounted) await walkMediaFiles(root.base, files, counter)
-        const onDisk = new Set(files)
-        const newFiles = files.filter((file) => !known.has(file))
-        const missing = []
-        for (const path of known) {
-          const album = collections.albums.find((entry) => path.startsWith(`${entry.folder.replace(/\/+$/, '')}/`))
-          if (!album || !album.root?.mounted) continue
-          if (!onDisk.has(path)) missing.push(path)
-        }
+        const newFiles = files.filter((file) => !known.has(nfc(file)))
+        const conflicts = newFiles.filter((file) => /_Conflict/i.test(file)).length
+        const scan = await scanMissing({ full: true })
+        const missing = scan.missingFiles.map((file) => file.path)
         const limit = Math.min(Math.max(Number(args.limit ?? 20), 1), 500)
         const lines = [
           `Scanned ${counter.count} file(s) under ${mounted.length} mounted root(s): ${files.length} media file(s).`,
           `In database: ${known.size}; newest database paths may live on unmounted roots.`,
-          `New on disk (not imported): ${newFiles.length}`,
+          `New on disk (not imported): ${newFiles.length}${conflicts ? ` (${conflicts} look like Synology conflict copies)` : ''}`,
         ]
         for (const file of newFiles.slice(0, limit)) lines.push(`  ${file}`)
         if (newFiles.length > limit) lines.push(`  … ${newFiles.length - limit} more`)
