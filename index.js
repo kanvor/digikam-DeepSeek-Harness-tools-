@@ -648,6 +648,15 @@ export function apply(ctx, rawConfig) {
         offset: { type: 'integer', description: 'Rows to skip for paging.' },
       },
     },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { text: { type: 'string' } },
+        required: ['text'],
+      },
+      render: (_args, value) => [{ type: 'text', text: value.text }],
+    },
     async execute(args = {}) {
       const limit = Math.min(Math.max(Number(args.limit ?? 50), 1), 500)
       const offset = Math.max(Number(args.offset ?? 0), 0)
