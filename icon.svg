@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="Photo library database">
+  <defs>
+    <linearGradient id="card" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4f8ef7"/>
+      <stop offset="1" stop-color="#2d5fd0"/>
+    </linearGradient>
+    <linearGradient id="db" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#8fb6ff"/>
+      <stop offset="1" stop-color="#5b86e5"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="26" fill="#101a2e"/>
+  <rect x="18" y="22" width="74" height="58" rx="8" fill="url(#card)" opacity="0.35" transform="rotate(-6 55 51)"/>
+  <rect x="24" y="30" width="74" height="58" rx="8" fill="url(#card)"/>
+  <circle cx="43" cy="47" r="7" fill="#ffd66b"/>
+  <path d="M30 79 L52 57 L66 71 L76 62 L92 79 Z" fill="#0d1830" opacity="0.55"/>
+  <g fill="url(#db)">
+    <ellipse cx="94" cy="86" rx="22" ry="9"/>
+    <path d="M72 86 h44 v16 a22 9 0 0 1 -44 0 Z"/>
+    <ellipse cx="94" cy="102" rx="22" ry="9"/>
+  </g>
+  <path d="M72 104 h44 v10 a22 9 0 0 1 -44 0 Z" fill="url(#db)"/>
+  <path d="M72 95 a22 9 0 0 0 44 0" fill="none" stroke="#0d1830" stroke-width="2" opacity="0.35"/>
+  <path d="M72 86 a22 9 0 0 0 44 0" fill="none" stroke="#0d1830" stroke-width="2" opacity="0.35"/>
+  <circle cx="64" cy="66" r="17" fill="none" stroke="#eaf1ff" stroke-width="4" opacity="0.9"/>
+  <path d="M76 78 L88 90" stroke="#eaf1ff" stroke-width="6" stroke-linecap="round" opacity="0.9"/>
+</svg>

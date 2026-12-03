@@ -1,0 +1,11 @@
+- insert:
+    - id: digikam-tools
+      name: '@local/digikam-tools'
+      config:
+        host: 127.0.0.1
+        port: 3306
+        user: digikam
+        database: digikam
+        # Password: set DIGIKAM_DB_PASSWORD in ~/.dsh/.env (recommended) or
+        # add a `password` key here. Never commit the real password.
+        backupDir: ~/.dsh/digikam-backups
