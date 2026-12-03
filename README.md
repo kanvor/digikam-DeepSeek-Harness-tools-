@@ -96,7 +96,9 @@ or add it as `password` to the plugin configuration. Optional keys: `client` (pa
 - Path comparison is Unicode-normalized (NFC), so diacritics in names match between database and disk.
 - Color and pick labels are internal digiKam tags (`Color Label …`, `Pick Label …`); the tools read and
   write them the same way.
-- Tags are expanded through the `TagsTree` closure table during search; tree changes rebuild it.
+- Tags are expanded through the `TagsTree` closure table during search. digiKam maintains that closure
+  with database triggers on `Tags`, so tag changes rely on those triggers and only fall back to manual
+  closure maintenance when a database has none.
 - Similarity is read from `digikam_similarity.ImageSimilarity`; when it is empty, run
   **Tools → Maintenance → Similarity scan** in digiKam.
 - `digikam_files new_on_disk` flags files that look like Synology `_Conflict` copies.
@@ -200,7 +202,9 @@ alebo ho doplň ako `password` do konfigurácie pluginu. Voliteľné kľúče: `
   a diskom.
 - Farba a pick label sú v digiKam interné štítky (`Color Label …`, `Pick Label …`), nástroje ich tak
   aj zapisujú.
-- Štítky sa pri hľadaní rozbaľujú cez closure tabuľku `TagsTree`; zmena stromu ju prestaví.
+- Štítky sa pri hľadaní rozbaľujú cez closure tabuľku `TagsTree`. digiKam ju udržiava pomocou
+  databázových triggerov na tabuľke `Tags`, takže zmeny štítkov sa spoliehajú na ne a ručné
+  prestavovanie sa použije len v databáze bez triggerov.
 - Podobnosť sa číta z `digikam_similarity.ImageSimilarity`; ak je prázdna, treba v digiKam spustiť
   **Tools → Maintenance → Similarity scan**.
 - `digikam_files new_on_disk` označí aj súbory, ktoré vyzerajú ako Synology `_Conflict` kópie.

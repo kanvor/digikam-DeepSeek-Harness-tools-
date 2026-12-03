@@ -1,6 +1,6 @@
 {
   "name": "@local/digikam-tools",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "private": true,
   "type": "module",
   "description": "DeepSeek Harness tools for a digiKam library in MariaDB: search, inspect, people, tags, duplicates, stats, geo, files, maintenance and repairs",

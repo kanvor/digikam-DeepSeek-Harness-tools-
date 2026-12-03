@@ -812,6 +812,15 @@ export function apply(ctx, rawConfig) {
     },
   })
 
+  let tagTriggerCache
+  async function tagTriggersPresent() {
+    if (tagTriggerCache === undefined) {
+      const rows = await query(`SELECT COUNT(*) AS c FROM information_schema.triggers WHERE trigger_schema = DATABASE() AND event_object_table = 'Tags'`)
+      tagTriggerCache = Number(rows[0].c) > 0
+    }
+    return tagTriggerCache
+  }
+
   let tagIndexCache = null
   let tagPathCache = null
 
@@ -923,6 +932,7 @@ export function apply(ctx, rawConfig) {
       if (!dryRun && args.confirm !== true) throw new Error('a real change needs confirm: true')
 
       const tag = args.tag ? await resolveTagExact(args.tag) : null
+      const triggers = await tagTriggersPresent()
       const statements = []
       let summary = ''
 
@@ -936,12 +946,21 @@ export function apply(ctx, rawConfig) {
         if (siblings.some((row) => String(row.name).toLowerCase() === name.toLowerCase())) {
           throw new Error(`tag ${JSON.stringify(name)} already exists under that parent`)
         }
-        const nextId = Number((await query('SELECT COALESCE(MAX(id), 0) + 1 AS id FROM Tags'))[0].id)
+        const nextId = Number((await query(`
+          SELECT GREATEST(
+            COALESCE((SELECT MAX(id) FROM Tags), 0),
+            COALESCE((SELECT MAX(id) FROM TagsTree), 0),
+            COALESCE((SELECT MAX(tagid) FROM ImageTags), 0),
+            COALESCE((SELECT MAX(tagid) FROM ImageTagProperties), 0)
+          ) + 1 AS id
+        `))[0].id)
         statements.push(`INSERT INTO Tags (id, pid, name, icon, iconkde) VALUES (${nextId}, ${parentId}, ${lit(name)}, NULL, NULL);`)
-        const rootTag = (await tagIndex()).get(0)
-        const ancestors = parent ? [parent, ...await ancestorsOf(parent)] : (rootTag ? [rootTag] : [])
-        for (const ancestor of ancestors) {
-          statements.push(`INSERT INTO TagsTree (id, pid) VALUES (${nextId}, ${ancestor.id});`)
+        if (!triggers) {
+          const rootTag = (await tagIndex()).get(0)
+          const ancestors = parent ? [parent, ...await ancestorsOf(parent)] : (rootTag ? [rootTag] : [])
+          for (const ancestor of ancestors) {
+            statements.push(`INSERT INTO TagsTree (id, pid) VALUES (${nextId}, ${ancestor.id});`)
+          }
         }
         summary = `create tag ${JSON.stringify(name)} (#${nextId}) under ${parent ? parent.name : 'root'}`
       }
@@ -961,7 +980,7 @@ export function apply(ctx, rawConfig) {
         if (parent && (await subtreeIds(tag.id)).includes(parent.id)) throw new Error('cannot move a tag into its own subtree')
         if (parentId === tag.pid) throw new Error('tag is already there')
         statements.push(`UPDATE Tags SET pid = ${parentId} WHERE id = ${tag.id};`)
-        statements.push(...await rebuildSubtreeStatements(tag.id, new Map([[tag.id, parentId]])))
+        if (!triggers) statements.push(...await rebuildSubtreeStatements(tag.id, new Map([[tag.id, parentId]])))
         summary = `move #${tag.id} ${tag.name} → ${parent ? parent.name : 'root'}`
       }
 
@@ -976,11 +995,11 @@ export function apply(ctx, rawConfig) {
         for (const child of children) {
           const childId = Number(child.id)
           statements.push(`UPDATE Tags SET pid = ${target.id} WHERE id = ${childId};`)
-          statements.push(...await rebuildSubtreeStatements(childId, new Map([[childId, target.id]])))
+          if (!triggers) statements.push(...await rebuildSubtreeStatements(childId, new Map([[childId, target.id]])))
         }
         statements.push(`DELETE FROM ImageTags WHERE tagid = ${tag.id};`)
         statements.push(`DELETE FROM ImageTagProperties WHERE tagid = ${tag.id};`)
-        statements.push(`DELETE FROM TagsTree WHERE id = ${tag.id} OR pid = ${tag.id};`)
+        if (!triggers) statements.push(`DELETE FROM TagsTree WHERE id = ${tag.id} OR pid = ${tag.id};`)
         statements.push(`DELETE FROM Tags WHERE id = ${tag.id};`)
         summary = `merge ${tag.name} (#${tag.id}) into ${target.name} (#${target.id})`
       }
@@ -1000,11 +1019,11 @@ export function apply(ctx, rawConfig) {
           if (ids.includes(childId)) continue
           const parentId = reparent ? reparent.id : 0
           statements.push(`UPDATE Tags SET pid = ${parentId} WHERE id = ${childId};`)
-          statements.push(...await rebuildSubtreeStatements(childId, new Map([[childId, parentId]])))
+          if (!triggers) statements.push(...await rebuildSubtreeStatements(childId, new Map([[childId, parentId]])))
         }
         statements.push(`DELETE FROM ImageTags WHERE tagid IN (${ids.join(',')});`)
         statements.push(`DELETE FROM ImageTagProperties WHERE tagid IN (${ids.join(',')});`)
-        statements.push(`DELETE FROM TagsTree WHERE id IN (${ids.join(',')}) OR pid IN (${ids.join(',')});`)
+        if (!triggers) statements.push(`DELETE FROM TagsTree WHERE id IN (${ids.join(',')}) OR pid IN (${ids.join(',')});`)
         statements.push(`DELETE FROM Tags WHERE id IN (${ids.join(',')});`)
         summary = `delete ${tag.name} (#${tag.id})${args.recursive === true ? ` and ${ids.length - 1} descendant(s)` : ''}`
       }
