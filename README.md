@@ -40,7 +40,7 @@ digikam_geo         {"action":"list","latMin":48.1,"latMax":48.2,"lonMin":17.0,"
 digikam_duplicates  {"limit":10}
 digikam_maintenance {"action":"thumbs_report"}
 digikam_files       {"action":"new_on_disk"}
-digikam_files       {"action":"export","filter":{"tag":"TURISTIKA","year":2024},"outputDir":"~/Desktop/vyber","maxSize":2000,"dryRun":false,"confirm":true}
+digikam_files       {"action":"export","filter":{"tag":"Travel","year":2024},"outputDir":"~/Desktop/vyber","maxSize":2000,"dryRun":false,"confirm":true}
 ```
 
 ### Installation
@@ -144,7 +144,7 @@ digikam_geo         {"action":"list","latMin":48.1,"latMax":48.2,"lonMin":17.0,"
 digikam_duplicates  {"limit":10}
 digikam_maintenance {"action":"thumbs_report"}
 digikam_files       {"action":"new_on_disk"}
-digikam_files       {"action":"export","filter":{"tag":"TURISTIKA","year":2024},"outputDir":"~/Desktop/vyber","maxSize":2000,"dryRun":false,"confirm":true}
+digikam_files       {"action":"export","filter":{"tag":"Travel","year":2024},"outputDir":"~/Desktop/vyber","maxSize":2000,"dryRun":false,"confirm":true}
 ```
 
 ### Inštalácia
